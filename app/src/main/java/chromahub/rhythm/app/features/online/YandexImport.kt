@@ -91,9 +91,7 @@ object YandexImport {
             downloading.value = left
             try {
                 for (t in queue) {
-                    while (OnlineDownloads.pending.value.size >= 3) delay(1000)
-                    withContext(Dispatchers.Main) { OnlineDownloads.download(t) }
-                    delay(300)
+                    OnlineDownloads.enqueue(t)
                     left--
                     downloading.value = left
                 }

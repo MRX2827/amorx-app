@@ -1,7 +1,7 @@
 package chromahub.rhythm.app.features.online
 
 import android.content.Context
-import com.google.gson.Gson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,7 +101,7 @@ object PlaylistStore {
     }
 }
 
-/** Скачивает плейлист по 2 песни за раз, чтобы не душить сеть и YouTube. */
+/** Playlist downloads share the same 60-transfer pool as manual and cloud downloads. */
 object PlaylistDownloader {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
@@ -114,28 +114,30 @@ object PlaylistDownloader {
 
     /** Возвращает текст ошибки или null, если загрузка запущена. */
     fun start(context: Context): String? {
-        OnlineDownloads.init(context)
         if (job?.isActive == true) return null
-        val todoNow = missing()
-        if (todoNow.isEmpty()) return null
-        val needBytes = todoNow.size * 6L * 1024 * 1024
-        val free = context.filesDir.usableSpace
-        if (free < needBytes + 300L * 1024 * 1024) {
-            val gb = needBytes / 1073741824.0
-            return "Мало места: на ${todoNow.size} песен нужно около %.1f ГБ".format(gb)
+        val todoNow: List<PlTrack>
+        try {
+            OnlineDownloads.init(context)
+            todoNow = missing()
+            if (todoNow.isEmpty()) return null
+            val needBytes = todoNow.size * 6L * 1024 * 1024
+            if (context.filesDir.usableSpace < needBytes + 300L * 1024 * 1024) {
+                return "Мало места: на ${todoNow.size} песен нужно около %.1f ГБ".format(needBytes / 1073741824.0)
+            }
+        } catch (error: Exception) {
+            android.util.Log.w("PlaylistDownloader", "Cannot prepare downloads", error)
+            return error.message ?: "Не удалось подготовить скачивание"
         }
         job = scope.launch {
             running.value = true
             try {
-                repeat(3) {
-                    for (t in missing()) {
-                        while (OnlineDownloads.pending.value.size >= 2) delay(300)
-                        OnlineDownloads.download(t.toOnline())
-                        delay(150)
-                    }
-                    while (OnlineDownloads.pending.value.isNotEmpty()) delay(500)
-                    if (missing().isEmpty()) return@launch
-                }
+                for (track in todoNow) OnlineDownloads.enqueue(track.toOnline())
+                while (OnlineDownloads.pending.value.isNotEmpty()) delay(300)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("PlaylistDownloader", "Playlist downloads failed", error)
+                OnlineDownloads.messages.tryEmit(error.message ?: "Не удалось скачать плейлист")
             } finally {
                 running.value = false
             }
@@ -201,11 +203,10 @@ object CloudPlaylists {
 
     suspend fun fetch(code: String): Result<List<PlTrack>> = withContext(Dispatchers.IO) {
         runCatching {
-            val (token, _) = CloudProfiles.session()
+            // Shared links are public, just like the website preview. No profile/session is required.
             val rq = Request.Builder()
                 .url(SupabaseConfig.URL + "/rest/v1/rpc/get_shared_playlist")
                 .header("apikey", SupabaseConfig.KEY)
-                .header("Authorization", "Bearer " + token)
                 .post(JSONObject().put("p_code", code).toString().toRequestBody(CloudProfiles.JSON_TYPE))
                 .build()
             val (c, resp) = CloudProfiles.exec(rq)
@@ -224,7 +225,7 @@ object CloudPlaylists {
                     if (o.isNull("art")) null else o.optString("art")
                 )
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 }
 
@@ -235,19 +236,30 @@ object PlaylistLinkImport {
     fun handle(context: Context, uri: android.net.Uri): Boolean {
         val code = CloudPlaylists.parseCode(uri.toString()) ?: return false
         val app = context.applicationContext
-        PlaylistStore.init(app)
         scope.launch {
-            android.widget.Toast.makeText(app, "Загружаем плейлист…", android.widget.Toast.LENGTH_SHORT).show()
-            CloudPlaylists.fetch(code)
-                .onSuccess { list ->
-                    PlaylistStore.replace(list)
-                    android.widget.Toast.makeText(app, "Импортировано песен: " + list.size, android.widget.Toast.LENGTH_LONG).show()
-                    val err = PlaylistDownloader.start(app)
-                    if (err != null) android.widget.Toast.makeText(app, err, android.widget.Toast.LENGTH_LONG).show()
+            try {
+                withContext(Dispatchers.IO) { PlaylistStore.init(app) }
+                android.widget.Toast.makeText(app, "Загружаем плейлист…", android.widget.Toast.LENGTH_SHORT).show()
+                importSharedPlaylist(
+                    fetch = { CloudPlaylists.fetch(code) },
+                    save = { PlaylistStore.replace(it) },
+                    startDownloads = { PlaylistDownloader.start(app) }
+                ).onSuccess { result ->
+                    PlaylistNav.open.value = true
+                    android.widget.Toast.makeText(app, "Импортировано песен: " + result.count, android.widget.Toast.LENGTH_LONG).show()
+                    result.downloadError?.let {
+                        android.widget.Toast.makeText(app, it, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }.onFailure { error ->
+                    android.util.Log.w("PlaylistLinkImport", "Cannot import shared playlist", error)
+                    android.widget.Toast.makeText(app, error.message ?: "Не удалось импортировать плейлист", android.widget.Toast.LENGTH_LONG).show()
                 }
-                .onFailure {
-                    android.widget.Toast.makeText(app, it.message ?: "Не удалось импортировать плейлист", android.widget.Toast.LENGTH_LONG).show()
-                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("PlaylistLinkImport", "Cannot prepare shared playlist", error)
+                android.widget.Toast.makeText(app, "Не удалось открыть плейлист: " + error.message, android.widget.Toast.LENGTH_LONG).show()
+            }
         }
         return true
     }

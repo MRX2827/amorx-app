@@ -12,13 +12,13 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 
 data class DownloadedTrack(
@@ -47,7 +47,6 @@ fun DownloadedTrack.toSong(): Song = Song(
 )
 
 object OnlineDownloads {
-    private const val CHUNK = 2L * 1024 * 1024
 
     val items = MutableStateFlow<List<DownloadedTrack>>(emptyList())
     val pending = MutableStateFlow<Map<String, PendingDownload>>(emptyMap())
@@ -57,7 +56,9 @@ object OnlineDownloads {
     private var appContext: Context? = null
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
+    private val audioDownloads = AudioDownloadEngine(client)
+    private val artworkSlots = Semaphore(2)
     private val active = HashSet<String>()
 
     @Synchronized
@@ -68,22 +69,37 @@ object OnlineDownloads {
         appContext = context.applicationContext
         // Недокачанные файлы после закрытия приложения больше не нужны
         d.listFiles { f -> f.extension == "part" }?.forEach { it.delete() }
-        val index = File(d, "index.json")
-        if (index.exists()) {
-            val loaded = runCatching {
-                gson.fromJson(index.readText(), Array<DownloadedTrack>::class.java)?.toList()
-            }.getOrNull().orEmpty()
-            items.value = loaded.filter { File(it.audioPath).exists() }
+        val index = android.util.AtomicFile(File(d, "index.json"))
+        if (index.baseFile.exists() || File(d, "index.json.bak").exists()) {
+            items.value = runCatching {
+                decodeDownloadedIndex(index.readFully().toString(Charsets.UTF_8)) { File(it).isFile }
+            }.getOrDefault(emptyList())
         }
     }
 
     @Synchronized
     private fun saveIndex() {
         val d = dir ?: return
-        runCatching { File(d, "index.json").writeText(gson.toJson(items.value)) }
+        val index = android.util.AtomicFile(File(d, "index.json"))
+        var output: java.io.FileOutputStream? = null
+        try {
+            output = index.startWrite()
+            output.write(gson.toJson(items.value).toByteArray(Charsets.UTF_8))
+            index.finishWrite(output)
+        } catch (error: Exception) {
+            index.failWrite(output)
+            android.util.Log.w("OnlineDownloads", "Cannot persist download index", error)
+            messages.tryEmit("Аудио загружено, но не удалось сохранить список скачанного: ${error.message}")
+        }
     }
 
     private val publicExports = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Bulk producers wait here instead of allocating a progress-map entry for every queued song. */
+    suspend fun enqueue(track: OnlineTrack) {
+        while (pending.value.size >= MAX_AUDIO_DOWNLOADS) delay(100)
+        download(track)
+    }
 
     fun download(track: OnlineTrack, exportToStorage: Boolean = false) {
         val d = dir ?: return
@@ -94,16 +110,21 @@ object OnlineDownloads {
             return
         }
         if (exportToStorage) publicExports.add(id)
-        synchronized(active) { if (!active.add(id)) return }
+        val startService = synchronized(active) {
+            val first = active.isEmpty()
+            if (!active.add(id)) return
+            first
+        }
         pending.update { it + (id to PendingDownload(track, 0f)) }
-        appContext?.let { DownloadService.start(it) }
+        if (startService) appContext?.let { DownloadService.start(it) }
 
         scope.launch {
             val part = File(d, "$id.part")
             try {
-                val audio = OnlineRepository.resolveAudio(track.videoUrl)
                 var lastPct = -1
-                downloadFile(audio.url, part) { fraction ->
+                val audio = audioDownloads.download(part, resolve = { attempt ->
+                    OnlineRepository.resolveDownloadAudio(track.videoUrl, attempt - 1)
+                }) { fraction ->
                     val pct = (fraction * 100).toInt()
                     if (pct != lastPct) {
                         lastPct = pct
@@ -113,7 +134,6 @@ object OnlineDownloads {
                 val target = File(d, "$id.${audio.suffix}")
                 if (target.exists()) target.delete()
                 if (!part.renameTo(target)) throw IOException("не удалось сохранить файл")
-                val art = downloadArtwork(track.artworkUrl, File(d, "$id.jpg"))
                 val entry = DownloadedTrack(
                     id = id,
                     videoUrl = track.videoUrl,
@@ -121,7 +141,7 @@ object OnlineDownloads {
                     artist = track.artist,
                     durationMs = track.durationMs,
                     audioPath = target.absolutePath,
-                    artworkPath = art,
+                    artworkPath = File(d, "$id.jpg").takeIf { it.isFile }?.absolutePath,
                     sizeBytes = target.length(),
                     addedAt = System.currentTimeMillis()
                 )
@@ -129,12 +149,30 @@ object OnlineDownloads {
                 saveIndex()
                 if (publicExports.remove(id)) appContext?.let { PublicSongExport.copy(it, entry.toSong()) }
                 messages.tryEmit("Скачано: ${track.title}")
+                // Audio is ready immediately; cover requests must not hold up a 60-song batch.
+                scope.launch {
+                    try {
+                        artworkSlots.withPermit {
+                            if (items.value.none { it.id == id && it.audioPath == target.absolutePath }) return@withPermit
+                            val art = downloadArtwork(track.artworkUrl, File(d, "$id.jpg")) ?: return@withPermit
+                            items.update { list -> list.map {
+                                if (it.id == id && it.audioPath == target.absolutePath) it.copy(artworkPath = art) else it
+                            } }
+                            saveIndex()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        android.util.Log.w("OnlineDownloads", "Optional cover failed for $id", error)
+                    }
+                }
             } catch (e: CancellationException) {
                 part.delete()
                 throw e
             } catch (e: Exception) {
                 part.delete()
-                messages.tryEmit("Не удалось скачать «${track.title}»: ${e.message}")
+                android.util.Log.w("OnlineDownloads", "Audio download failed for $id (${e.javaClass.simpleName})", e)
+                messages.tryEmit("Не удалось скачать «${track.title}»: ${e.message ?: "ошибка сети или недоступное видео"}")
             } finally {
                 publicExports.remove(id)
                 synchronized(active) { active.remove(id) }
@@ -151,67 +189,25 @@ object OnlineDownloads {
         saveIndex()
     }
 
-    /** Качаем кусками по 2 МБ: так YouTube не душит скорость. */
-    private fun downloadFile(url: String, out: File, onProgress: (Float) -> Unit) {
-        out.delete()
-        FileOutputStream(out).use { fos ->
-            var offset = 0L
-            var total = -1L
-            while (total < 0 || offset < total) {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("Range", "bytes=$offset-${offset + CHUNK - 1}")
-                    .build()
-                client.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                    val body = resp.body ?: throw IOException("пустой ответ")
-                    val base = offset
-                    if (resp.code == 200) {
-                        // Сервер проигнорировал Range и отдал файл целиком
-                        val len = body.contentLength()
-                        val got = copy(body.byteStream(), fos) { sum ->
-                            onProgress(if (len > 0) sum.toFloat() / len else 0f)
-                        }
-                        offset = got
-                        total = got
-                        return@use
-                    }
-                    val parsedTotal = resp.header("Content-Range")
-                        ?.substringAfter('/', "")
-                        ?.toLongOrNull()
-                    if (parsedTotal != null) total = parsedTotal
-                    val got = copy(body.byteStream(), fos) { sum ->
-                        onProgress(if (total > 0) (base + sum).toFloat() / total else 0f)
-                    }
-                    if (got == 0L) throw IOException("пустой фрагмент")
-                    offset += got
-                    if (parsedTotal == null && got < CHUNK) total = offset
-                }
-            }
-        }
-    }
-
-    private fun copy(input: InputStream, output: OutputStream, onBytes: (Long) -> Unit): Long {
-        val buffer = ByteArray(32 * 1024)
-        var sum = 0L
-        while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            output.write(buffer, 0, n)
-            sum += n
-            onBytes(sum)
-        }
-        return sum
-    }
-
     private fun downloadArtwork(url: String?, out: File): String? {
         if (url.isNullOrBlank()) return null
         for (candidate in amorx.playback.ArtworkQuality.candidates(url)) {
             try {
                 client.newCall(Request.Builder().url(candidate).build()).execute().use { response ->
                     if (!response.isSuccessful) return@use
-                    val bytes = response.body?.bytes() ?: return@use
-                    if (bytes.size > 12 * 1024 * 1024) return@use
+                    val body = response.body ?: return@use
+                    if (body.contentLength() > 12 * 1024 * 1024) return@use
+                    val bytes = body.byteStream().use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val size = input.read(buffer)
+                            if (size < 0) break
+                            if (out.size() + size > 12 * 1024 * 1024) throw IOException("Обложка слишком большая")
+                            out.write(buffer, 0, size)
+                        }
+                        out.toByteArray()
+                    }
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                     val width = bounds.outWidth

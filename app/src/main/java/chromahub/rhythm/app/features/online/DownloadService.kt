@@ -27,23 +27,37 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureChannel()
-        val first = build(OnlineDownloads.pending.value)
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(ID, first)
+        try {
+            ensureChannel()
+            val first = build(OnlineDownloads.pending.value)
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(ID, first)
+            }
+        } catch (error: RuntimeException) {
+            // Promotion happens asynchronously in the Service, outside startForegroundService's try/catch.
+            android.util.Log.w("DownloadService", "Android rejected foreground promotion", error)
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
         if (job == null) {
             val nm = getSystemService(NotificationManager::class.java)
             job = scope.launch {
-                OnlineDownloads.pending.collect { map ->
-                    if (map.isEmpty()) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    } else {
-                        nm.notify(ID, build(map))
+                try {
+                    OnlineDownloads.pending.collect { map ->
+                        if (map.isEmpty()) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        } else {
+                            nm.notify(ID, build(map))
+                        }
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: RuntimeException) {
+                    android.util.Log.w("DownloadService", "Cannot update download notification", error)
+                    stopSelf()
                 }
             }
         }
@@ -91,7 +105,7 @@ class DownloadService : Service() {
         fun start(context: Context) {
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java))
-            }
+            }.onFailure { android.util.Log.w("DownloadService", "Cannot start download notification", it) }
         }
     }
 }

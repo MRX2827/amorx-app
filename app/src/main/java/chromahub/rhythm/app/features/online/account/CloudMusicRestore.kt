@@ -48,13 +48,15 @@ internal data class CloudMusicRestorePreview(
 
     companion object {
         private val videoId = Regex("[A-Za-z0-9_-]{11}")
+        internal fun decodeTrack(item: JsonElement): RestoreMusicTrack? =
+            item.takeIf { it.isJsonObject }?.asJsonObject?.track()
         fun parse(payload: String): CloudMusicRestorePreview {
             val root = try { JsonParser.parseString(payload).asJsonObject }
             catch (_: RuntimeException) { throw IOException("Не удалось прочитать облачную копию") }
             val online = root.get("amorx_online")?.takeIf { it.isJsonObject }?.asJsonObject
             var skipped = 0
             fun tracks(items: List<JsonElement>): List<RestoreMusicTrack> = items.mapNotNull { item ->
-                val track = item.takeIf { it.isJsonObject }?.asJsonObject?.track()
+                val track = decodeTrack(item)
                 if (track == null) skipped++
                 track
             }.distinctBy { it.id }

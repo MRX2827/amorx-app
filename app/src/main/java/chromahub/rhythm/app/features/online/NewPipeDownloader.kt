@@ -41,8 +41,7 @@ class NewPipeDownloader private constructor(private val client: OkHttpClient) : 
     }
 
     companion object {
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
+        private const val USER_AGENT = AUDIO_USER_AGENT
 
         @Volatile
         private var ready = false

@@ -142,7 +142,8 @@ private fun onlineToJson(context: Context): JsonObject {
     val dl = JsonArray()
     OnlineDownloads.items.value.forEach { t ->
         val e = JsonObject()
-        e.addProperty("videoUrl", t.videoUrl)
+        e.addProperty("id", t.id)
+        e.addProperty("videoUrl", "https://www.youtube.com/watch?v=${t.id}")
         e.addProperty("title", t.title)
         e.addProperty("artist", t.artist)
         e.addProperty("dur", t.durationMs)
@@ -215,30 +216,27 @@ private fun applyOnline(context: Context, o: JsonObject) {
     val dl = o.get("downloads")?.takeIf { it.isJsonArray }?.asJsonArray
     if (dl != null) {
         val tracks = dl.mapNotNull { el ->
-            val x = el.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
-            val url = x.str("videoUrl") ?: return@mapNotNull null
-            OnlineTrack(url, x.str("title").orEmpty(), x.str("artist").orEmpty(), x.long("dur"), x.str("artwork"))
+            val track = CloudMusicRestorePreview.decodeTrack(el) ?: return@mapNotNull null
+            // Backups may contain an expired CDN URL or a legacy offline_ id. Resolve from the stable video ID.
+            OnlineTrack("https://www.youtube.com/watch?v=${track.id}", track.title, track.artist, track.durationMs, track.artwork)
         }
         restoreDownloads(tracks)
     }
 }
 
-/** Докачивает треки по два за раз, чтобы не забить сеть сотней одновременных загрузок. */
+/** Every restore uses the shared 60-download audio pool. */
 private fun restoreDownloads(tracks: List<OnlineTrack>) {
     if (tracks.isEmpty()) return
     restoreScope.launch {
         for (t in tracks) {
             if (OnlineDownloads.items.value.any { it.id == t.id }) continue
-            var waited = 0
-            while (OnlineDownloads.pending.value.size >= 2 && waited < 400) {
-                delay(1500)
-                waited++
-            }
             try {
-                OnlineDownloads.download(t)
-            } catch (_: Exception) {
+                OnlineDownloads.enqueue(t)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("CloudMusicRestore", "Cannot enqueue ${t.id}", error)
             }
-            delay(300)
         }
     }
 }

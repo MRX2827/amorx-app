@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.ChannelInfoItem
@@ -31,8 +33,6 @@ data class OnlineTrack(
     val id: String get() = videoUrl.substringAfter("v=", videoUrl).substringBefore("&")
 }
 
-data class ResolvedAudio(val url: String, val suffix: String)
-
 fun OnlineTrack.toSong(streamUrl: String): Song = Song(
     id = "online_$id",
     title = title,
@@ -45,6 +45,12 @@ fun OnlineTrack.toSong(streamUrl: String): Song = Song(
 )
 
 object OnlineRepository {
+    // Extractor pages/JavaScript are much larger than audio buffers. Keep playback responsive
+    // while the download engine transfers up to 60 audio files concurrently.
+    private val downloadResolves = Semaphore(8)
+
+    suspend fun resolveDownloadAudio(videoUrl: String, alternative: Int): ResolvedAudio =
+        downloadResolves.withPermit { resolveAudio(videoUrl, alternative) }
 
     suspend fun search(query: String): List<OnlineTrack> = withContext(Dispatchers.IO) {
         NewPipeDownloader.init()
@@ -114,17 +120,20 @@ object OnlineRepository {
     }
 
     /** Ссылки на аудио протухают, поэтому получаем их только перед воспроизведением или загрузкой. */
-    suspend fun resolveAudio(videoUrl: String): ResolvedAudio = withContext(Dispatchers.IO) {
+    suspend fun resolveAudio(videoUrl: String): ResolvedAudio = resolveAudio(videoUrl, 0)
+
+    suspend fun resolveAudio(videoUrl: String, alternative: Int): ResolvedAudio = withContext(Dispatchers.IO) {
         NewPipeDownloader.init()
         val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-        val best = info.audioStreams
+        val candidates = info.audioStreams
             .filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
-            .maxWithOrNull(
-                compareBy<AudioStream>(
-                    { it.format == MediaFormat.M4A },
-                    { it.averageBitrate }
-                )
-            ) ?: error("Нет доступного аудиопотока")
+            .sortedWith(
+                compareByDescending<AudioStream>(
+                    { it.format == MediaFormat.M4A }
+                ).thenByDescending { it.averageBitrate }
+            ).distinctBy { it.content }
+        if (candidates.isEmpty()) error("Нет доступного аудиопотока: видео удалено или ограничено")
+        val best = candidates[alternative.coerceAtLeast(0) % candidates.size]
         ResolvedAudio(best.content, best.format?.suffix ?: "m4a")
     }
 
