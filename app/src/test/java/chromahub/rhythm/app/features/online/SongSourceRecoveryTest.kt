@@ -32,6 +32,16 @@ class SongSourceRecoveryTest {
     @Test fun collaborationUsesLeadArtistAndTitleEvidence() {
         assertNotNull(SongSourceMatcher.score(original.copy(title="See You Again",artist="Wiz Khalifa, Charlie Puth"),replacement.copy(title="Wiz Khalifa - See You Again ft. Charlie Puth",artist="Wiz Khalifa")))
     }
+    @Test fun featuredArtistsDoNotHideTheSameSong() {
+        assertNotNull(SongSourceMatcher.score(original.copy(title="2 Of Amerikaz Most Wanted",artist="2Pac - Topic",durationMs=247_000),
+            replacement.copy(title="2Pac - 2 Of Amerikaz Most Wanted (feat. Snoop Dogg)",artist="Seven Hip-Hop",durationMs=247_000)))
+        assertNotNull(SongSourceMatcher.score(original.copy(title="The Next Episode",durationMs=162_000),
+            replacement.copy(title="Dr. Dre - The Next Episode (Official Music Video) ft. Snoop Dogg, Kurupt, Nate Dogg",artist="Dr. Dre",durationMs=198_000)))
+    }
+    @Test fun cyrillicAndLatinArtistNamesMatchWithoutLosingTheTitle() {
+        assertNotNull(SongSourceMatcher.score(original.copy(title="Мурас",artist="Mirbek Atabekov - Topic",durationMs=220_000),
+            replacement.copy(title="Мирбек Атабеков - Мурас (Official Video)",artist="Mirbek Atabekov",durationMs=225_000)))
+    }
     @Test fun longLoopsAndUnknownTitlesAreRejected() {
         assertNull(SongSourceMatcher.score(original,replacement.copy(durationMs=3_600_000)))
         assertNull(SongSourceMatcher.score(original.copy(title="Без названия"),replacement))

@@ -23,12 +23,20 @@ internal object SongSourceMatcher {
     private val ignored = setOf("official", "music", "video", "audio", "lyrics", "lyric", "visualizer", "hd", "hq", "4k", "1080p", "720p", "клип", "официальный", "текст", "remastered", "remaster", "version", "full", "feat", "ft", "featuring", "explicit", "dirty", "clean", "edit")
     private val unknown = setOf("unknown", "unknown artist", "неизвестный исполнитель", "без названия")
 
+    private val cyrillic = mapOf('а' to "a", 'б' to "b", 'в' to "v", 'г' to "g", 'д' to "d", 'е' to "e",
+        'ж' to "zh", 'з' to "z", 'и' to "i", 'к' to "k", 'л' to "l", 'м' to "m", 'н' to "n", 'о' to "o",
+        'п' to "p", 'р' to "r", 'с' to "s", 'т' to "t", 'у' to "u", 'ф' to "f", 'х' to "kh", 'ц' to "ts",
+        'ч' to "ch", 'ш' to "sh", 'щ' to "sch", 'ъ' to "", 'ы' to "y", 'ь' to "", 'э' to "e", 'ю' to "yu", 'я' to "ya")
     private fun normalize(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFKD)
         .replace(Regex("\\p{M}+"), "").lowercase(Locale.ROOT)
         .replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim().replace(Regex("\\s+"), " ")
 
-    private fun artist(value: String) = normalize(value).replace(Regex("(?:\\btopic\\b|\\bofficial\\b|vevo)"), "").replace(" ", "")
-    private fun words(value: String) = normalize(value).split(' ').filter { it.isNotBlank() && it !in ignored }.toSet()
+    private fun latin(value: String) = normalize(value).map { cyrillic[it] ?: it.toString() }.joinToString("")
+    private fun artist(value: String) = latin(value).replace(Regex("(?:\\btopic\\b|\\bofficial\\b|vevo)"), "").replace(" ", "")
+    private fun words(value: String) = latin(value).split(' ').filter { it.isNotBlank() && it !in ignored }.toSet()
+    private fun titleWords(value: String): Set<String> = words(value.split(Regex("\\s+[-–—]\\s+")).joinToString(" ") {
+        it.replace(Regex("(?i)\\s*[\\[(]?(?:feat\\.?|ft\\.?|featuring)\\s+.*$"), "")
+    })
     private fun versions(value: String): Set<String> {
         val s = normalize(value)
         return buildSet {
@@ -55,14 +63,14 @@ internal object SongSourceMatcher {
         val owner = artist(original.artist)
         val lead = artist(original.artist.split(Regex("(?i)\\s+(?:feat\\.?|ft\\.?|featuring)\\s+|\\s*[,;&×]\\s*")).first())
         val candidateOwner = artist(candidate.artist)
-        val titleArtist = normalize(candidate.title).replace(" ", "")
+        val titleArtist = latin(candidate.title).replace(" ", "")
         val ownerKnown = owner.isNotBlank() && normalize(original.artist) !in unknown
         val artistMatch = ownerKnown && (owner == candidateOwner ||
             (owner.length >= 3 && (owner in candidateOwner || owner in titleArtist)) ||
             (lead.length >= 4 && (lead == candidateOwner || lead in candidateOwner || lead in titleArtist)))
         val artistWords = words(original.artist)
-        val left = words(original.title) - artistWords
-        val right = (words(candidate.title) - artistWords).filterNot {
+        val left = titleWords(original.title) - artistWords
+        val right = (titleWords(candidate.title) - artistWords).filterNot {
             Regex("(?:19|20)[0-9]{2}").matches(it) && it !in left
         }.toSet()
         if (left.isEmpty() || right.isEmpty()) return null
