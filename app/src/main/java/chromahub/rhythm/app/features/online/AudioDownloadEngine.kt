@@ -14,7 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 
-data class ResolvedAudio(val url: String, val suffix: String)
+data class ResolvedAudio @JvmOverloads constructor(val url: String, val suffix: String, val source: SongSource? = null)
 
 internal const val MAX_AUDIO_DOWNLOADS = 60
 internal const val AUDIO_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; rv:153.0) Gecko/20100101 Firefox/153.0"
@@ -46,7 +46,7 @@ internal class AudioDownloadEngine(
                 throw cancelled
             } catch (error: Exception) {
                 output.delete()
-                if (attempt == attempts || (error is AudioHttpFailure && !error.retryable)) throw error
+                if (attempt == attempts || error is NoAvailableSongException || (error is AudioHttpFailure && !error.retryable)) throw error
                 progress(0f)
                 backoff(attempt, (error as? AudioHttpFailure)?.retryAfterMillis ?: 0L)
             }

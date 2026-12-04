@@ -1,6 +1,13 @@
 package chromahub.rhythm.app.features.online
 
 import android.net.Uri
+import android.content.Context
+import android.util.AtomicFile
+import java.io.File
+import java.io.IOException
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import chromahub.rhythm.app.shared.data.model.Song
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,17 +56,64 @@ object OnlineRepository {
     // while the download engine transfers up to 60 audio files concurrently.
     private val downloadResolves = Semaphore(8)
 
-    suspend fun resolveDownloadAudio(videoUrl: String, alternative: Int): ResolvedAudio =
-        downloadResolves.withPermit { resolveAudio(videoUrl, alternative) }
+    private val candidateClient = OkHttpClient.Builder().connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
+    private var replacementFile: AtomicFile? = null
+    private val recovery = SongSourceRecovery(
+        search = { query -> searchVideoCandidates(query).map { it.source() } },
+        resolve = { source, alternative -> downloadResolves.withPermit { resolveAudio(source.videoUrl, alternative) } },
+        unavailable = { it.javaClass == ContentNotAvailableException::class.java },
+        probe = { audio ->
+            candidateClient.newCall(Request.Builder().url(audio.url).header("User-Agent", AUDIO_USER_AGENT)
+                .header("Range", "bytes=0-1023").build()).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Недоступный аудиопоток: HTTP ${response.code}")
+                val type = response.header("Content-Type").orEmpty().lowercase()
+                if (type.startsWith("text/html") || type.startsWith("application/json") ||
+                    (response.body?.byteStream()?.read(ByteArray(64)) ?: -1) <= 0) throw IOException("Сервер не вернул аудио")
+            }
+        }
+    )
 
-    suspend fun search(query: String): List<OnlineTrack> = withContext(Dispatchers.IO) {
+    private fun OnlineTrack.source() = SongSource(id, title, artist, durationMs, artworkUrl)
+
+    @Synchronized
+    fun initSourceReplacements(context: Context) {
+        if (replacementFile != null) return
+        val file = AtomicFile(File(context.applicationContext.filesDir, "amorx_source_replacements.json"))
+        replacementFile = file
+        runCatching { recovery.seed(SongReplacementCodec.decode(file.readFully().toString(Charsets.UTF_8))) }
+    }
+
+    @Synchronized
+    fun rememberDownloadedSource(originalId: String, source: SongSource) {
+        recovery.confirm(originalId, source)
+        val file = replacementFile ?: return
+        var stream: java.io.FileOutputStream? = null
+        try {
+            stream = file.startWrite()
+            stream.write(SongReplacementCodec.encode(recovery.snapshot()).toByteArray(Charsets.UTF_8))
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            android.util.Log.w("SongSourceRecovery", "Cannot persist source replacement", error)
+        }
+    }
+
+    fun forgetSourceAttempt(id: String) = recovery.forgetAttempt(id)
+
+    suspend fun resolveDownloadAudio(track: OnlineTrack, alternative: Int): ResolvedAudio =
+        recovery.audio(track.source(), alternative)
+
+    suspend fun search(query: String): List<OnlineTrack> = searchTracks(query, true)
+    internal suspend fun searchVideoCandidates(query: String): List<OnlineTrack> = searchTracks(query, false)
+
+    private suspend fun searchTracks(query: String, musicFirst: Boolean): List<OnlineTrack> = withContext(Dispatchers.IO) {
         NewPipeDownloader.init()
         val service = ServiceList.YouTube
-        val filters: List<List<String>> = listOf(
+        val filters = if (musicFirst) listOf(
             listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
-            listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
-            emptyList()
-        )
+            listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), emptyList()
+        ) else listOf(listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), emptyList())
         var lastError: Exception? = null
         for (filter in filters) {
             try {

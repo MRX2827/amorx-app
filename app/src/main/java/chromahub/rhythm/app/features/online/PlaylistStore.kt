@@ -8,6 +8,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -74,7 +75,7 @@ object PlaylistStore {
 
     fun add(list: List<PlTrack>): Int {
         val before = tracks.value.size
-        tracks.value = (tracks.value + list).distinctBy { it.id }.take(MAX)
+        tracks.update { (it + list).distinctBy { track -> track.id }.take(MAX) }
         save()
         return tracks.value.size - before
     }
@@ -84,13 +85,18 @@ object PlaylistStore {
         save()
     }
 
+    fun replaceSource(originalId: String, replacement: PlTrack) {
+        tracks.update { list -> list.map { if (it.id == originalId) replacement else it }.distinctBy { it.id } }
+        save()
+    }
+
     fun setOwnCode(code: String?) {
         ownCode.value = code
         save()
     }
 
     fun remove(id: String) {
-        tracks.value = tracks.value.filter { it.id != id }
+        tracks.update { list -> list.filter { it.id != id } }
         save()
     }
 

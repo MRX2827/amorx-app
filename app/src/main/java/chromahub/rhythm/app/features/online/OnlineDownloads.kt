@@ -67,6 +67,7 @@ object OnlineDownloads {
         val d = File(context.applicationContext.filesDir, "online_downloads").apply { mkdirs() }
         dir = d
         appContext = context.applicationContext
+        OnlineRepository.initSourceReplacements(context)
         // Недокачанные файлы после закрытия приложения больше не нужны
         d.listFiles { f -> f.extension == "part" }?.forEach { it.delete() }
         val index = android.util.AtomicFile(File(d, "index.json"))
@@ -123,7 +124,7 @@ object OnlineDownloads {
             try {
                 var lastPct = -1
                 val audio = audioDownloads.download(part, resolve = { attempt ->
-                    OnlineRepository.resolveDownloadAudio(track.videoUrl, attempt - 1)
+                    OnlineRepository.resolveDownloadAudio(track, attempt - 1)
                 }) { fraction ->
                     val pct = (fraction * 100).toInt()
                     if (pct != lastPct) {
@@ -131,32 +132,42 @@ object OnlineDownloads {
                         pending.update { it + (id to PendingDownload(track, fraction)) }
                     }
                 }
+                val source = audio.source ?: SongSource(id, track.title, track.artist, track.durationMs, track.artworkUrl)
+                val actualId = source.id
+                val duration = source.durationMs.takeIf { it > 0 } ?: track.durationMs
+                // Keep the temp/physical path unique to this request, even if two old IDs resolve to one recording.
                 val target = File(d, "$id.${audio.suffix}")
                 if (target.exists()) target.delete()
                 if (!part.renameTo(target)) throw IOException("не удалось сохранить файл")
                 val entry = DownloadedTrack(
-                    id = id,
-                    videoUrl = track.videoUrl,
+                    id = actualId,
+                    videoUrl = source.videoUrl,
                     title = track.title,
                     artist = track.artist,
-                    durationMs = track.durationMs,
+                    durationMs = duration,
                     audioPath = target.absolutePath,
                     artworkPath = File(d, "$id.jpg").takeIf { it.isFile }?.absolutePath,
                     sizeBytes = target.length(),
                     addedAt = System.currentTimeMillis()
                 )
-                items.update { list -> list.filter { it.id != id } + entry }
+                items.update { list -> list.filter { it.id != actualId && it.id != id } + entry }
                 saveIndex()
+                if (actualId != id) {
+                    OnlineRepository.rememberDownloadedSource(id, source)
+                    PlaylistStore.replaceSource(id, PlTrack(actualId, track.title, track.artist, duration, source.artwork))
+                    appContext?.let { DownloadedLyrics.prepare(it, OnlineTrack(source.videoUrl, track.title, track.artist, duration, source.artwork)) }
+                    android.util.Log.i("SongSourceRecovery", "Replaced unavailable video $id with $actualId")
+                }
                 if (publicExports.remove(id)) appContext?.let { PublicSongExport.copy(it, entry.toSong()) }
-                messages.tryEmit("Скачано: ${track.title}")
+                messages.tryEmit(if (actualId == id) "Скачано: ${track.title}" else "Скачано: ${track.title} — подобрана доступная запись")
                 // Audio is ready immediately; cover requests must not hold up a 60-song batch.
                 scope.launch {
                     try {
                         artworkSlots.withPermit {
-                            if (items.value.none { it.id == id && it.audioPath == target.absolutePath }) return@withPermit
-                            val art = downloadArtwork(track.artworkUrl, File(d, "$id.jpg")) ?: return@withPermit
+                            if (items.value.none { it.id == actualId && it.audioPath == target.absolutePath }) return@withPermit
+                            val art = downloadArtwork(source.artwork ?: track.artworkUrl, File(d, "$id.jpg")) ?: return@withPermit
                             items.update { list -> list.map {
-                                if (it.id == id && it.audioPath == target.absolutePath) it.copy(artworkPath = art) else it
+                                if (it.id == actualId && it.audioPath == target.absolutePath) it.copy(artworkPath = art) else it
                             } }
                             saveIndex()
                         }
@@ -175,6 +186,7 @@ object OnlineDownloads {
                 messages.tryEmit("Не удалось скачать «${track.title}»: ${e.message ?: "ошибка сети или недоступное видео"}")
             } finally {
                 publicExports.remove(id)
+                OnlineRepository.forgetSourceAttempt(id)
                 synchronized(active) { active.remove(id) }
                 pending.update { it - id }
             }
