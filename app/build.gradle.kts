@@ -32,8 +32,8 @@ android {
         
         val overrideVersionCode = project.findProperty("versionCodeOverride")?.toString()?.toIntOrNull()
         val overrideVersionName = project.findProperty("versionNameOverride")?.toString()
-        versionCode = overrideVersionCode ?: 554991343
-        versionName = overrideVersionName ?: "5.5.499.1343"
+        versionCode = overrideVersionCode ?: 554991344
+        versionName = overrideVersionName ?: "5.5.499.1344"
 
         val overrideReleaseDate = project.findProperty("releaseDateOverride")?.toString()
         buildConfigField("String", "RELEASE_DATE", "\"${overrideReleaseDate ?: "2026-10-13"}\"")
@@ -359,3 +359,25 @@ fun getProperties(fileName: String): Properties? {
 
 fun Properties.property(key: String) =
     this.getProperty(key) ?: "$key missing"
+
+// Apply to dependencies before D8/R8, for every Android build variant (minSdk 26).
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.instrumentation.transformClassesWith(
+            NewPipeCompatibilityFactory::class.java,
+            com.android.build.api.instrumentation.InstrumentationScope.ALL
+        ) {}
+    }
+}
+
+abstract class NewPipeCompatibilityFactory : com.android.build.api.instrumentation.AsmClassVisitorFactory<
+    com.android.build.api.instrumentation.InstrumentationParameters.None
+> {
+    override fun isInstrumentable(data: com.android.build.api.instrumentation.ClassData): Boolean =
+        data.className.startsWith("org.schabi.newpipe.extractor.")
+
+    override fun createClassVisitor(
+        context: com.android.build.api.instrumentation.ClassContext,
+        next: org.objectweb.asm.ClassVisitor
+    ): org.objectweb.asm.ClassVisitor = amorx.build.LegacyUrlCodecVisitor(next)
+}

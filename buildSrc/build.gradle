@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { google(); mavenCentral(); maven { url = uri('https://jitpack.io') } }
+dependencies {
+    implementation 'org.ow2.asm:asm:9.8'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation('com.github.TeamNewPipe:NewPipeExtractor:v0.27.1') { transitive = false }
+}
