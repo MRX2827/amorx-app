@@ -39,6 +39,11 @@ struct RootScreen: View {
                             }.navigationBarHidden(true)
                         }.navigationViewStyle(.stack)
                     }
+                    if downloads.batchVisible {
+                        DownloadBatchCard(downloads: downloads)
+                            .padding(.horizontal, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     if !keyboardVisible {
                         MiniPlayerBar { withAnimation(.spring()) { fullPlayer = true } }
                         if width != .regular && !landscapeRail { bottomNavigation }
@@ -46,6 +51,7 @@ struct RootScreen: View {
                 }
             }
         }
+        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: downloads.batchVisible)
         .task(id: cloud.uid) {
             if LayoutPreview.isActive { return }
             fullPlayer = false; restore = nil; songStory = nil; page = 0
@@ -288,5 +294,52 @@ struct OnlineScreen: View {
             Picker("Онлайн", selection: $tab) { Text("Моя волна").tag(0); Text("Поиск").tag(1) }.pickerStyle(.segmented).padding()
             if tab == 0 { WaveScreen() } else { SearchScreen() }
         }
+    }
+}
+
+struct DownloadBatchCard: View {
+    @ObservedObject var downloads: Downloads
+    private var progress: BatchProgress { downloads.batch }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                MXIcon("arrow.down.circle.fill", size: 27)
+                    .foregroundColor(.amorx)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(progress.isActive ? "Скачивание музыки" : "Скачивание завершено")
+                        .font(.subheadline.weight(.semibold))
+                    Text("\(progress.finished) из \(progress.total)" +
+                         (progress.failed > 0 ? " · Ошибок: \(progress.failed)" : "") +
+                         (progress.isActive && !SpeedLabel.text(progress.bytesPerSecond).isEmpty ? " · " + SpeedLabel.text(progress.bytesPerSecond) : ""))
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Spacer()
+                Text("\(progress.percent)%").font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundColor(.amorx)
+                if progress.isActive {
+                    RoundButton(icon: "xmark") { downloads.cancelAll() }
+                        .accessibilityLabel("Остановить скачивание")
+                } else {
+                    RoundButton(icon: "xmark") { downloads.dismissSummary() }
+                        .accessibilityLabel("Закрыть")
+                }
+            }
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.amorx.opacity(0.15))
+                    Capsule().fill(Color.amorx)
+                        .frame(width: geometry.size.width * progress.fraction)
+                        .animation(.easeInOut(duration: 0.25), value: progress.fraction)
+                }
+            }.frame(height: 6)
+            if !progress.isActive && progress.failed > 0 {
+                Button("Повторить неудачные") { downloads.retryFailed() }
+                    .buttonStyle(PressScale()).foregroundColor(.amorx)
+            }
+        }
+        .padding(14)
+        .background(Color.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.vertical, 4)
     }
 }
